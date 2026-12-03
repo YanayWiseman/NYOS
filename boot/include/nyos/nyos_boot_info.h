@@ -95,8 +95,78 @@ struct nyos_memory_map_entry
     uint64_t length;  // The size of this RAM region in bytes (not in 4 KB pages).
     uint32_t type;  // What this RAM is used for, using the values from enum nyos_memory_type.
     uint32_t reserved;  // Explicit 4 byte padding set to 0. Because attributes is an 8 byte uint64_t, the compiler would insert 4 bytes of hidden padding after type anyway to align so we might aswell have control of it if ykwim
-    uint64_t attributes;
+    uint64_t attributes;  // Extra hardware flags copied directly from the firmware, such as UEFI memory caching attributes or extended E820 attributes from BIOS.
 };
+
+// Tell the NYOS kernel the exact byte order of colors for every pixel in the screen's framebuffer memory.
+enum nyos_framebuffer_pixel_format
+{
+    NYOS_FRAMEBUFFER_PIXEL_FORMAT_UNKNOWN,  // The pixel layout could not be determined or is unsupported, signaling the NYOS kernel not to draw using standard assumptions.
+    NYOS_FRAMEBUFFER_PIXEL_FORMAT_RGBX8,  // Each 32 bit pixel stores Red in byte 0, Green in byte 1, Blue in byte 2, and 1 unused padding byte in byte 3. 
+    NYOS_FRAMEBUFFER_PIXEL_FORMAT_BGRX8,  // Byte 0 is Blue, byte 1 is Green, byte 2 is Red, and byte 3 is unused padding, common in UEFI GOP
+    NYOS_FRAMEBUFFER_PIXEL_FORMAT_BITMASK  // The hardware uses custom bit positions for Red, Green, and Blue
+};
+
+/*
+ * Struct to give the NYOS kernel everything it needs to draw pixels directly onto the monitor after UEFI GOP shuts down.
+ * pitch is the number of bytes between the starts of adjacent scanlines.
+ */
+struct nyos_framebuffer_info
+{
+    uint64_t address;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t pixel_format;
+};
+
+/*
+ * This strcut is passed to the NYOS kernel in RDI!!!
+ *
+ * memory_map_address points to an array of nyos_memory_map_entry.
+ * kernel_physical_base/kernel_virtual_base identify the lowest loaded
+ * address of the kernel image. kernel_size is the span from the lowest
+ * loaded address to the highest loaded end address, including any gaps.
+ *
+ * A zero initramfs_address and initramfs_size mean no initramfs is present.
+ * A zero framebuffer.address means no framebuffer is provided.
+ */
+struct nyos_boot_info
+{
+    uint64_t magic;
+    uint32_t version;
+    uint32_t size;
+
+    uint32_t firmware_type;
+    uint32_t flags;
+
+    uint64_t memory_map_address;
+    uint64_t memory_map_entry_count;
+
+    uint64_t kernel_physical_base;
+    uint64_t kernel_virtual_base;
+    uint64_t kernel_size;
+
+    uint64_t initramfs_address;
+    uint64_t initramfs_size;
+
+    struct nyos_framebuffer_info framebuffer;
+};
+
+/* Compile time checks: all bootloaders and the NYOS kernel must agree. */
+#if defined(__cplusplus)
+#define NYOS_STATIC_ASSERT(condition, message) static_assert(condition, message)
+#else
+#define NYOS_STATIC_ASSERT(condition, message) _Static_assert(condition, message)
+#endif
+
+NYOS_STATIC_ASSERT(sizeof(struct nyos_memory_map_entry) == 32, "nyos_memory_map_entry ABI size changed");
+NYOS_STATIC_ASSERT(sizeof(struct nyos_framebuffer_info) == 24, "nyos_framebuffer_info ABI size changed");
+NYOS_STATIC_ASSERT(offsetof(struct nyos_boot_info, memory_map_address) == 24, "nyos_boot_info memory map offset changed");
+NYOS_STATIC_ASSERT(offsetof(struct nyos_boot_info, framebuffer) == 80, "nyos_boot_info framebuffer offset changed");
+NYOS_STATIC_ASSERT(sizeof(struct nyos_boot_info) == 104, "nyos_boot_info ABI size changed");
+
+#undef NYOS_STATIC_ASSERT
 
 #ifdef __cplusplus
 }
