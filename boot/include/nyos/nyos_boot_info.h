@@ -49,7 +49,54 @@ enum nyos_boot_info_flags
     NYOS_BOOT_INFO_FLAG_INITRAMFS_VALID = UINT32_C(1) << 1
 };
 
+/*
+ * Enum to help describe every chunk of phisycal RAM.
+ *
+ * USABLE:
+ *   Available for general allocation by the kernel.
+ * RESERVED:
+ *   Must not be used by the kernel.
+ * ACPI_RECLAIMABLE:
+ *   ACPI data; reclaimable after the kernel has copied/processed it.
+ * ACPI_NVS:
+ *   ACPI non volatile sleep state memory; preserve it.
+ * BAD:
+ *   Known bad physical memory; never use it.
+ * BOOTLOADER_RECLAIMABLE:
+ *   Occupied by bootloader data that the kernel may reclaim after it has
+ *   finished consuming the boot information and other bootloader data.
+ * KERNEL_AND_MODULES:
+ *   Occupied by the loaded kernel or boot modules; do not reclaim.
+ */
+enum nyos_memory_type
+{
+    NYOS_MEMORY_USABLE = 1,
+    NYOS_MEMORY_RESERVED,
+    NYOS_MEMORY_ACPI_RECLAIMABLE,
+    NYOS_MEMORY_ACPI_NVS,
+    NYOS_MEMORY_BAD,
+    NYOS_MEMORY_BOOTLOADER_RECLAIMABLE,
+    NYOS_MEMORY_KERNEL_AND_MODULES
+};
 
+/*
+ * Describe one normalized physical memory range.
+ * When a bootloader starts up, it asks the firmware for a list of all RAM regions in the system.
+ * It converts that list into an array of nyos_memory_map_entry structs and passes the array's location and item count to the NYOS kernel.
+ * 
+ * base and length are byte quantities, not page counts.
+ * attributes preserves the source firmware's attributes where available:
+ * UEFI descriptor attributes are copied as-is; E820 attributes are
+ * zero-extended. The meaning of those raw bits is firmware-specific.
+ */
+struct nyos_memory_map_entry
+{
+    uint64_t base;  // The starting physical memory address of this RAM region in bytes.
+    uint64_t length;  // The size of this RAM region in bytes (not in 4 KB pages).
+    uint32_t type;  // What this RAM is used for, using the values from enum nyos_memory_type.
+    uint32_t reserved;  // Explicit 4 byte padding set to 0. Because attributes is an 8 byte uint64_t, the compiler would insert 4 bytes of hidden padding after type anyway to align so we might aswell have control of it if ykwim
+    uint64_t attributes;
+};
 
 #ifdef __cplusplus
 }
