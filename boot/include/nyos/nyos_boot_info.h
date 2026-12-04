@@ -113,44 +113,39 @@ enum nyos_framebuffer_pixel_format
  */
 struct nyos_framebuffer_info
 {
-    uint64_t address;
+    uint64_t address;  // The physical RAM address of the top left pixel (0,0);
     uint32_t width;
     uint32_t height;
-    uint32_t pitch;
-    uint32_t pixel_format;
+    uint32_t pitch;  // The number of bytes (not pixels) between the start of one horizontal row of pixels and the start of the next row below it.
+    uint32_t pixel_format;  // One of the nyos_framebuffer_pixel_format's values
 };
 
 /*
  * This strcut is passed to the NYOS kernel in RDI!!!
  *
- * memory_map_address points to an array of nyos_memory_map_entry.
- * kernel_physical_base/kernel_virtual_base identify the lowest loaded
- * address of the kernel image. kernel_size is the span from the lowest
- * loaded address to the highest loaded end address, including any gaps.
- *
- * A zero initramfs_address and initramfs_size mean no initramfs is present.
- * A zero framebuffer.address means no framebuffer is provided.
+ * Because the System V x86-64 calling convention passes the first pointer argument in RDI,
+ * The C NYOS kernel entry point receives this struct automatically without needing inline assembly
  */
 struct nyos_boot_info
 {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t size;
+    uint64_t magic;  // Should hold 0x544F4F42534F594E
+    uint32_t version;  // Holds the protocol version so the NYOS kernel knows the struct layout matches what it expects.
+    uint32_t size;  // Holds the total byte size of the struct (104), allowing future versions to safely extend the structure.
 
-    uint32_t firmware_type;
-    uint32_t flags;
+    uint32_t firmware_type;  // Value from nyos_firmware types.
+    uint32_t flags;  // A bitmask indicating whether optional features (FRAMEBUFFER_VALID or INITRAMFS_VALID) are present.
 
-    uint64_t memory_map_address;
-    uint64_t memory_map_entry_count;
+    uint64_t memory_map_address;  // The physical address pointing to the start of the nyos_memory_map_entry array.
+    uint64_t memory_map_entry_count;  // he total number of entries in that array so the NYOS kernel knows where to stop looping.
 
-    uint64_t kernel_physical_base;
-    uint64_t kernel_virtual_base;
-    uint64_t kernel_size;
+    uint64_t kernel_physical_base;  // The lowest physical RAM address where the bootloader loaded the NYOS kernel's binary.
+    uint64_t kernel_virtual_base;  //  The lowest virtual address where the NYOS kernel is mapped (equal to physical base in Version 1 identity mapping).
+    uint64_t kernel_size;  // The total byte span from the start of the NYOS kernel to its highest loaded address, letting the NYOS kernel avoid overwriting itself.
 
-    uint64_t initramfs_address;
-    uint64_t initramfs_size;
+    uint64_t initramfs_address;  // The physical RAM address where the initramfs archive was loaded (or 0 if none was loaded).
+    uint64_t initramfs_size;  // The size of the initramfs file in bytes (or 0 if none was loaded).
 
-    struct nyos_framebuffer_info framebuffer;
+    struct nyos_framebuffer_info framebuffer;  // The embedded 24 byte struct containing the screen's physical address, resolution, pitch, and pixel format.
 };
 
 /* Compile time checks: all bootloaders and the NYOS kernel must agree. */
@@ -160,12 +155,15 @@ struct nyos_boot_info
 #define NYOS_STATIC_ASSERT(condition, message) _Static_assert(condition, message)
 #endif
 
+// Confirm structs sizes
 NYOS_STATIC_ASSERT(sizeof(struct nyos_memory_map_entry) == 32, "nyos_memory_map_entry ABI size changed");
 NYOS_STATIC_ASSERT(sizeof(struct nyos_framebuffer_info) == 24, "nyos_framebuffer_info ABI size changed");
 NYOS_STATIC_ASSERT(offsetof(struct nyos_boot_info, memory_map_address) == 24, "nyos_boot_info memory map offset changed");
 NYOS_STATIC_ASSERT(offsetof(struct nyos_boot_info, framebuffer) == 80, "nyos_boot_info framebuffer offset changed");
 NYOS_STATIC_ASSERT(sizeof(struct nyos_boot_info) == 104, "nyos_boot_info ABI size changed");
 
+// Delete the temporary NYOS_STATIC_ASSERT macros once the checks finish.
+// This keeps the header clean so it does not pollute the global macro namespace of any .c or .cpp file that includes NYOS_BOOT_INFO_H.
 #undef NYOS_STATIC_ASSERT
 
 #ifdef __cplusplus
