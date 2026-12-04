@@ -3,6 +3,20 @@
 #include <elf.h>
 #include "../include/nyos/nyos_boot_info.h"
 
+static void DebugPutChar(char Character)
+{
+    __asm__ __volatile__("outb %0, $0xE9" : : "a"(Character));
+}
+
+static void DebugPrint(const char* Message)
+{
+    while (*Message != '\0')
+    {
+        DebugPutChar(*Message);
+        ++Message;
+    }
+}
+
 void uint64ToChar16(UINT64 integer, CHAR16* buffer);
 void Fail(EFI_SYSTEM_TABLE* SystemTable, CHAR16* Message);
 void Halt(void);
@@ -14,7 +28,7 @@ BOOLEAN IsElf(VOID* Buffer, UINT64 BufferSize);
 
 #define MAX_IDENTITY_ADDRESS 0x100000000ULL
 
-__attribute__((noreturn))
+__attribute__((noreturn, used))
 void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint, UINT64 BootInfoAddress);
 EFI_STATUS AllocatePagesBelow4G(EFI_SYSTEM_TABLE* SystemTable, UINTN Pages, EFI_MEMORY_TYPE MemoryType, EFI_PHYSICAL_ADDRESS* Address);
 EFI_STATUS PrepareMemoryMapBuffers(EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DESCRIPTOR** RawMap, UINTN* RawMapCapacity, struct nyos_memory_map_entry** NormalizedMap, UINTN* NormalizedMapCapacity);
@@ -40,6 +54,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     // Initialize the UEFI libraries using the parameters
     InitializeLib(ImageHandle, SystemTable);
 
+    // DEBUG
+    DebugPrint("UEFI: efi_main reached!\r\n");
     // Clear the screen and display the bootloader banner.
     uefi_call_wrapper(SystemTable->ConOut->ClearScreen, 1, SystemTable->ConOut);
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Hello From NYOS!\r\n");
@@ -99,6 +115,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     }
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"\nSuccessfully opened kernel.elf!\r\n");
 
+    // DEBUG
+    DebugPrint("UEFI: kernel.elf opened!\r\n");
     // Figure out the size of the file
     EFI_GUID FileInfoGuid = EFI_FILE_INFO_ID;
 
@@ -387,7 +405,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     }
 
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Kernel segments loaded successfully!\r\n");
-
+    // DEBUG
+    DebugPrint("UEFI: Kernel segments loaded!\r\n");
     // The kernel is linked at a low physical address
     // This first implementation identity maps only the first 4 GB
     if (MaxAddress > MAX_IDENTITY_ADDRESS || ElfHeader->e_entry >= MAX_IDENTITY_ADDRESS)
@@ -428,7 +447,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
             PageDirectory[j] = PhysicalAddress | PAGE_PRESENT | PAGE_WRITABLE | PAGE_LARGE;
         }
     }
-
+    // DEBUG
+    DebugPrint("UEFI: Page tables created!\r\n");
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Identity page tables created!\r\n");
 
     // Allocate a separate 64 KB kernel stack
@@ -469,6 +489,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
 
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Exiting UEFI boot services...\r\n");
 
+    DebugPrint("UEFI: About to exit Boot Services!\r\n");
     // This routine performs the final GetMemoryMap immediately followed by ExitBootServices.
     Status = ExitBootServicesAndGetMap(ImageHandle, SystemTable, RawMemoryMap, RawMemoryMapCapacity, NyosMemoryMap, NyosMemoryMapCapacity, BootInfo, MinAddress, AllocationSize);
     if (EFI_ERROR(Status))
@@ -476,7 +497,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         // Boot services may still be available if ExitBootServices failed.
         Fail(SystemTable, L"ExitBootServices failed!\r\n");
     }
-
+    // DEBUG
+    DebugPrint("UEFI: Boot Services exited!\r\n");
+    DebugPrint("UEFI: Jumping to kernel!\r\n");
     // No UEFI calls after this point. BootInfo and its memory map are identity-mapped.
     JumpToKernel(PageTablesAddress, StackTop, ElfHeader->e_entry, BootInfoAddress);
 
@@ -792,27 +815,44 @@ EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* S
     Output: no return values
 */
 
-__attribute__((noreturn))
+__attribute__((noreturn, used))
 void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint, UINT64 BootInfoAddress)
 {
-    __asm__ __volatile__
-    (
-        "cli\n"
-        "mov %0, %%cr3\n"
-        "mov %1, %%rsp\n"
-        "andq $-16, %%rsp\n"
-        "subq $8, %%rsp\n"
-        "movq $0, (%%rsp)\n"
-        "cld\n"
-        "mov %3, %%rdi\n"
-        "jmp *%2\n"
-        :
-        : "r"(PageTableAddress), "r"(StackTop),
-          "r"(EntryPoint), "r"(BootInfoAddress)
-        : "rdi", "memory"
-    );
+    /* Force the four values into fixed registers so the compiler cannot reorder them with the clobbers. */
+    register UINT64 pml4  __asm__("rax") = PageTableAddress;
+    register UINT64 stack __asm__("rdx") = StackTop;
+    register UINT64 entry __asm__("rcx") = EntryPoint;
+    register UINT64 info  __asm__("rsi") = BootInfoAddress;
 
-    __builtin_unreachable();
+    __asm__ __volatile__(
+        "cli\n\t"
+
+        /* Clear PGE so the subsequent CR3 load flushes everything */
+        "mov %%cr4, %%r8\n\t"
+        "and $~0x80, %%r8\n\t"          /* CR4.PGE = 0 */
+        "mov %%r8, %%cr4\n\t"
+
+        "mov %%rax, %%cr3\n\t"          /* new page tables (identity 0-4 GiB) */
+
+        /* Optional: re-enable PGE if you want it later
+           "or $0x80, %%r8\n\t"
+           "mov %%r8, %%cr4\n\t"
+        */
+
+        "mov %%rdx, %%rsp\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $8, %%rsp\n\t"
+        "movq $0, (%%rsp)\n\t"          /* fake return address */
+
+        "cld\n\t"
+        "mov %%rsi, %%rdi\n\t"          /* BootInfo → first argument */
+        "xor %%rbp, %%rbp\n\t"
+        "jmp *%%rcx\n\t"                /* never returns */
+        :
+        : "r"(pml4), "r"(stack), "r"(entry), "r"(info)
+        : "r8", "memory", "cc"
+    );
+    __builtin_unreachable();;
 }
 
 /*
