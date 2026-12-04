@@ -18,7 +18,7 @@ const struct memory_allocation* memory_allocations(uint32_t* count)
 
 
 /*
-	nitializes the physical allocator once.
+	Initializes the physical allocator once.
 	Input: E820 map and entry count.
 	Output: True on success.
 */
@@ -50,6 +50,97 @@ bool memory_init(const struct e820_entry* map, uint32_t count)
     return true;
 }
 
+/*
+    Reserves pages at an exact physical address.
+    Input: Page-aligned physical base and number of 4 KiB pages.
+    Output: True if the complete range is usable and not already allocated.
+*/
+bool memory_alloc_pages_at(uint32_t base, uint32_t pages)
+{
+    if (memory_map == NULL || pages == 0 || (base & (PAGE_SIZE - 1)) != 0 || base < LOW_MEMORY_END)
+    {
+        return false;
+    }
+
+    uint64_t bytes = (uint64_t)pages * PAGE_SIZE;
+    uint64_t end = (uint64_t)base + bytes;
+    if (end > ADDRESS_LIMIT || end <= base || bytes > UINT32_MAX)
+    {
+        return false;
+    }
+
+    /* Walk the union of usable E820 regions to cover the complete allocation. */
+    uint64_t covered_until = base;
+    while (covered_until < end)
+    {
+        uint64_t furthest_usable_end = covered_until;
+
+        for (uint32_t i = 0; i < memory_map_count; ++i)
+        {
+            const struct e820_entry* region = &memory_map[i];
+            uint64_t region_end = region->base + region->length;
+
+            if (region->type == 1 && region->base <= covered_until && region_end > furthest_usable_end)
+            {
+                furthest_usable_end = region_end;
+            }
+        }
+
+        if (furthest_usable_end == covered_until)
+        {
+            return false;
+        }
+
+        covered_until = furthest_usable_end < end ? furthest_usable_end : end;
+    }
+
+    /* Non-usable E820 entries override overlapping usable entries. */
+    for (uint32_t i = 0; i < memory_map_count; ++i)
+    {
+        const struct e820_entry* region = &memory_map[i];
+        if (region->type == 1 || region->length == 0)
+        {
+            continue;
+        }
+
+        uint64_t region_end = region->base + region->length;
+        if ((uint64_t)base < region_end && region->base < end)
+        {
+            return false;
+        }
+    }
+
+    /* Never overlap a range already reserved by this bootloader. */
+    for (uint32_t i = 0; i < allocation_count; ++i)
+    {
+        uint64_t allocation_end = (uint64_t)allocations[i].base + allocations[i].length;
+        if ((uint64_t)base < allocation_end && allocations[i].base < end)
+        {
+            return false;
+        }
+    }
+
+    if (allocation_count != 0 && (uint64_t)allocations[allocation_count - 1].base + allocations[allocation_count - 1].length == base)
+    {
+        allocations[allocation_count - 1].length += (uint32_t)bytes;
+    }
+    else
+    {
+        if (allocation_count == MEMORY_MAX_ALLOCATIONS)
+        {
+            return false;
+        }
+
+        allocations[allocation_count++] = (struct memory_allocation) {base, (uint32_t)bytes};
+    }
+
+    if (end > next_address)
+    {
+        next_address = end;
+    }
+
+    return true;
+}
 
 /*
 	Reserves contiguous physical pages.
