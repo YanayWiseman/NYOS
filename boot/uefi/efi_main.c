@@ -1,6 +1,7 @@
 #include <efi.h>
 #include <efilib.h>
 #include <elf.h>
+#include "../include/nyos/nyos_boot_info.h"
 
 void uint64ToChar16(UINT64 integer, CHAR16* buffer);
 void Fail(EFI_SYSTEM_TABLE* SystemTable, CHAR16* Message);
@@ -14,8 +15,10 @@ BOOLEAN IsElf(VOID* Buffer, UINT64 BufferSize);
 #define MAX_IDENTITY_ADDRESS 0x100000000ULL
 
 __attribute__((noreturn))
-void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint);
-EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable);
+void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint, UINT64 BootInfoAddress);
+EFI_STATUS AllocatePagesBelow4G(EFI_SYSTEM_TABLE* SystemTable, UINTN Pages, EFI_MEMORY_TYPE MemoryType, EFI_PHYSICAL_ADDRESS* Address);
+EFI_STATUS PrepareMemoryMapBuffers(EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DESCRIPTOR** RawMap, UINTN* RawMapCapacity, struct nyos_memory_map_entry** NormalizedMap, UINTN* NormalizedMapCapacity);
+EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DESCRIPTOR* RawMap, UINTN RawMapCapacity, struct nyos_memory_map_entry* NormalizedMap, UINTN NormalizedMapCapacity, struct nyos_boot_info* BootInfo, UINT64 KernelBase, UINT64 KernelSize);
 
 /*
     Main function for the UEFI Bootloader, defined as efi_main to invoke the entry point specidief by the EFI executable.
@@ -51,6 +54,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         Fail(SystemTable, L"Failed to get loaded image protocol!\r\n");
     }
     // Now loadedImage points to the protocol interface
+
+    // The new page tables identity-map only the first 4 GiB, including this
+    // currently executing EFI image. Reject firmware placements outside it.
+    UINT64 LoaderImageBase = (UINT64)(UINTN)loadedImage->ImageBase;
+    if (LoaderImageBase >= MAX_IDENTITY_ADDRESS || loadedImage->ImageSize > MAX_IDENTITY_ADDRESS - LoaderImageBase)
+    {
+        Fail(SystemTable, L"UEFI loader image is outside the supported 4 GB map!\r\n");
+    }
 
     CHAR16 imageSizeString[21];
 
@@ -185,6 +196,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     {
         Fail(SystemTable, L"ELF file is not an executable!\r\n");
     }
+    if(ElfHeader->e_ident[EI_VERSION] != EV_CURRENT || ElfHeader->e_version != EV_CURRENT || ElfHeader->e_ehsize != sizeof(Elf64_Ehdr))
+    {
+        Fail(SystemTable, L"Unsupported or malformed ELF header!\r\n");
+    }
+
     CHAR16 EntryPointString[21];
     CHAR16 ProgramHeaderOffsetString[21];
     CHAR16 ProgramHeaderCountString[21];
@@ -225,18 +241,26 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         Fail(SystemTable, L"Program header table exceeds ELF file bounds!\r\n");
     }
 
-    // Calc the adress of the program header table inside the ELF buffer
+    // Calc the address of the program header table inside the ELF buffer
     Elf64_Phdr* ProgramHeaders = (Elf64_Phdr*)((UINT8*)KernelBuffer + ElfHeader->e_phoff);
 
     // Find the complete memory range required by all PT_LOAD segments.
     UINT64 MinAddress = ~((UINT64)0);
     UINT64 MaxAddress = 0;
+    UINT64 LastSegmentEnd = 0;
+    UINT32 LoadSegmentCount = 0;
+    BOOLEAN EntryIsExecutable = FALSE;
 
     // Iterate over all of the program hedaers
     for(UINT16 i = 0; i < ElfHeader->e_phnum; i++)
     {
+        if (ProgramHeaders->p_type == PT_DYNAMIC || ProgramHeaders->p_type == PT_INTERP)
+        {
+            Fail(SystemTable, L"Dynamic or interpreted ELF files are unsupported!\r\n");
+        }
+
         // Only load specific type of segments
-        if(ProgramHeaders->p_type == PT_LOAD && ProgramHeaders->p_memsz > 0)
+        if(ProgramHeaders->p_type == PT_LOAD)
         {
             // Ensure the segment's memory size is large enough.
             if (ProgramHeaders->p_memsz < ProgramHeaders->p_filesz)
@@ -250,24 +274,58 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
                 Fail(SystemTable, L"Segment exceeds ELF file bounds!\r\n");
             }
 
+            if (ProgramHeaders->p_vaddr != ProgramHeaders->p_paddr)
+            {
+                Fail(SystemTable, L"V1 requires identity linked ELF segments!\r\n");
+            }
+
             // Ensure the virtual adSdress range doesn't overflow.
             if (ProgramHeaders->p_memsz > ~((UINT64)0) - ProgramHeaders->p_paddr)
             {
                 Fail(SystemTable, L"Physical segment address overflow!\r\n");
             }
 
+            if (ProgramHeaders->p_memsz == 0)
+            {
+                ProgramHeaders++;
+                continue;
+            }
+            if (ProgramHeaders->p_align > 1 &&
+                ((ProgramHeaders->p_align & (ProgramHeaders->p_align - 1)) != 0 ||
+                 ((ProgramHeaders->p_vaddr ^ ProgramHeaders->p_offset) &
+                  (ProgramHeaders->p_align - 1)) != 0))
+            {
+                Fail(SystemTable, L"Invalid ELF segment alignment!\r\n");
+            }
+
+            if (ProgramHeaders->p_vaddr >= MAX_IDENTITY_ADDRESS ||
+                ProgramHeaders->p_memsz > MAX_IDENTITY_ADDRESS - ProgramHeaders->p_vaddr)
+            {
+                Fail(SystemTable, L"ELF segment exceeds the supported 4 GB identity map!\r\n");
+            }
+
+            if (LoadSegmentCount != 0 && ProgramHeaders->p_vaddr < LastSegmentEnd)
+            {
+                Fail(SystemTable, L"ELF load segments overlap or are out of order!\r\n");
+            }
+
             UINT64 SegmentStart = ProgramHeaders->p_paddr;
             UINT64 SegmentEnd = SegmentStart + ProgramHeaders->p_memsz;
+            LastSegmentEnd = SegmentEnd;
+            ++LoadSegmentCount;
 
-            // Align the segment boundaries to 4 KiB pages.
+            if ((ProgramHeaders->p_flags & PF_X) != 0 && ElfHeader->e_entry >= ProgramHeaders->p_vaddr && ElfHeader->e_entry - ProgramHeaders->p_vaddr < ProgramHeaders->p_memsz)
+            {
+                EntryIsExecutable = TRUE;
+            }
+
             UINT64 PageStart = SegmentStart & ~((UINT64)EFI_PAGE_SIZE - 1);
-
             if (SegmentEnd > ~((UINT64)0) - (EFI_PAGE_SIZE - 1))
             {
                 Fail(SystemTable, L"Segment alignment overflow!\r\n");
             }
 
-            UINT64 PageEnd = (SegmentEnd + EFI_PAGE_SIZE - 1) & ~((UINT64)EFI_PAGE_SIZE - 1);
+            UINT64 PageEnd = (SegmentEnd + EFI_PAGE_SIZE - 1) &~((UINT64)EFI_PAGE_SIZE - 1);
 
             if (PageStart < MinAddress)
             {
@@ -284,12 +342,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         ProgramHeaders++;
     }
 
-    // Ensure we found at least one loadable segment
-    if (MinAddress == ~((UINT64)0) || MaxAddress <= MinAddress)
+    // Ensure the entry point belongs to an executable PT_LOAD segment.
+    if (!EntryIsExecutable)
+    {
+        Fail(SystemTable, L"ELF entry point is not inside an executable segment!\r\n");
+    }
+
+    // Ensure we found at least one loadable segment.
+    if (LoadSegmentCount == 0 || MinAddress == ~((UINT64)0) || MaxAddress <= MinAddress)
     {
         Fail(SystemTable, L"No valid loadable segments found!\r\n");
     }
-
     // Calculate the required allocation size.
     UINT64 AllocationSize = MaxAddress - MinAddress;
 
@@ -331,14 +394,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     {
         Fail(SystemTable, L"Kernel is outside the supported 4 GB range!\r\n");
     }
-
-    // Allocate six contiguous pages for our page tables:
+   // Allocate six contiguous pages for our page tables:
     // 1 PML4, 1 PDPT, and 4 page directories
     EFI_PHYSICAL_ADDRESS PageTablesAddress = 0;
 
-    Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages, 4, AllocateAnyPages, EfiLoaderData, 6, &PageTablesAddress);
-
-    if (EFI_ERROR(Status) || PageTablesAddress + 6 * EFI_PAGE_SIZE > MAX_IDENTITY_ADDRESS)
+    Status = AllocatePagesBelow4G(SystemTable, 6, EfiLoaderData, &PageTablesAddress);
+    if (EFI_ERROR(Status))
     {
         Fail(SystemTable, L"Failed to allocate page tables below 4 GB!\r\n");
     }
@@ -349,7 +410,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     UINT64* PDPT = (UINT64*)(UINTN)(PageTablesAddress + EFI_PAGE_SIZE);
 
     // Connect PML4 entry 0 to the PDPT
-    PML4[0] = PageTablesAddress + EFI_PAGE_SIZE | PAGE_PRESENT | PAGE_WRITABLE;
+    PML4[0] = (PageTablesAddress + EFI_PAGE_SIZE) | PAGE_PRESENT | PAGE_WRITABLE;
 
     // Connect four PDPT entries to four page directories
     // Each page directory maps 1 GiB using 2 MB pages
@@ -373,80 +434,340 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     // Allocate a separate 64 KB kernel stack
     EFI_PHYSICAL_ADDRESS StackAddress = 0;
 
-    Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages, 4, AllocateAnyPages, EfiLoaderData, 16, &StackAddress);
-
-    if (EFI_ERROR(Status) || StackAddress + 16 * EFI_PAGE_SIZE > MAX_IDENTITY_ADDRESS)
+    Status = AllocatePagesBelow4G(SystemTable, 16, EfiLoaderData, &StackAddress);
+    if (EFI_ERROR(Status))
     {
-        Fail(SystemTable, L"Failed to allocate kernel stack below 4 GiB!\r\n");
+        Fail(SystemTable, L"Failed to allocate kernel stack below 4 GB!\r\n");
     }
 
     UINT64 StackTop = StackAddress + 16 * EFI_PAGE_SIZE;  // The stack grows downwards
 
     uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Kernel stack allocated!\r\n");
 
-    uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Exiting UEFI boot services...\r\n");
-
-    // This must be our last UEFI boot services operation
-    // UEFI's memory allocator, console text output (ConOut), file system protocols, and watchdog timers are destroyed
-    // Calling SystemTable->ConOut->OutputString after this line will crash the machine
-    Status = ExitBootServicesAndGetMap(ImageHandle, SystemTable);
+    // Allocate the shared boot information below 4 GiB so the current identity map covers it.
+    EFI_PHYSICAL_ADDRESS BootInfoAddress = 0;
+    Status = AllocatePagesBelow4G(SystemTable, 1, EfiLoaderData, &BootInfoAddress);
     if (EFI_ERROR(Status))
     {
-        // Boot services may still be available if ExitBootServices failed
+        Fail(SystemTable, L"Failed to allocate NYOS BootInfo!\r\n");
+    }
+
+    struct nyos_boot_info* BootInfo = (struct nyos_boot_info*)(UINTN)BootInfoAddress;
+    SetMem(BootInfo, sizeof(*BootInfo), 0);
+
+    // Allocate both memory-map buffers before the final GetMemoryMap/ExitBootServices pair.
+    EFI_MEMORY_DESCRIPTOR* RawMemoryMap = NULL;
+    UINTN RawMemoryMapCapacity = 0;
+    struct nyos_memory_map_entry* NyosMemoryMap = NULL;
+    UINTN NyosMemoryMapCapacity = 0;
+
+    Status = PrepareMemoryMapBuffers(SystemTable, &RawMemoryMap, &RawMemoryMapCapacity, &NyosMemoryMap, &NyosMemoryMapCapacity);
+    if (EFI_ERROR(Status))
+    {
+        Fail(SystemTable, L"Failed to allocate memory-map buffers!\r\n");
+    }
+
+    uefi_call_wrapper(SystemTable->ConOut->OutputString, 2, SystemTable->ConOut, L"Exiting UEFI boot services...\r\n");
+
+    // This routine performs the final GetMemoryMap immediately followed by ExitBootServices.
+    Status = ExitBootServicesAndGetMap(ImageHandle, SystemTable, RawMemoryMap, RawMemoryMapCapacity, NyosMemoryMap, NyosMemoryMapCapacity, BootInfo, MinAddress, AllocationSize);
+    if (EFI_ERROR(Status))
+    {
+        // Boot services may still be available if ExitBootServices failed.
         Fail(SystemTable, L"ExitBootServices failed!\r\n");
     }
 
-    // No UEFI calls after this point
-    // Switch page tables and stack, then jump to kernel_main
-    JumpToKernel(PageTablesAddress, StackTop, ElfHeader->e_entry);
+    // No UEFI calls after this point. BootInfo and its memory map are identity-mapped.
+    JumpToKernel(PageTablesAddress, StackTop, ElfHeader->e_entry, BootInfoAddress);
 
     return EFI_SUCCESS;
 }
 
 /*
-    Function gets the final UEFI memory map and exit boot services.
-    The map is retrieved immediately before ExitBootServices because allocations and other boot service calls can change its map key.
-    input: The image handle and system table (efi_main params)
-    Output: EFI_STATUS representing succuss of the function
+    Function to allocate pages at physical addresses covered by the first 4 GiB identity map.
 */
 
-EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable)
+EFI_STATUS AllocatePagesBelow4G(EFI_SYSTEM_TABLE* SystemTable, UINTN Pages, EFI_MEMORY_TYPE MemoryType, EFI_PHYSICAL_ADDRESS* Address)
+{
+    if (Pages == 0 || Address == NULL)
+    {
+        return EFI_INVALID_PARAMETER;
+    }
+
+    EFI_PHYSICAL_ADDRESS AllocationAddress = MAX_IDENTITY_ADDRESS - 1;
+    EFI_STATUS Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages, 4, AllocateMaxAddress, MemoryType, Pages, &AllocationAddress);
+
+    if (EFI_ERROR(Status))
+    {
+        return Status;
+    }
+
+    if (AllocationAddress >= MAX_IDENTITY_ADDRESS || Pages > (MAX_IDENTITY_ADDRESS - AllocationAddress) / EFI_PAGE_SIZE)
+    {
+        return EFI_OUT_OF_RESOURCES;
+    }
+
+    *Address = AllocationAddress;
+    return EFI_SUCCESS;
+}
+
+/*
+    Function to reserve the raw firmware map buffer and the normalized NYOS map buffer.
+    All allocations happen before the final GetMemoryMap/ExitBootServices pair.
+*/
+
+EFI_STATUS PrepareMemoryMapBuffers(EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DESCRIPTOR** RawMap, UINTN* RawMapCapacity, struct nyos_memory_map_entry** NormalizedMap, UINTN* NormalizedMapCapacity)
 {
     UINTN MapSize = 0;
     UINTN MapKey = 0;
     UINTN DescriptorSize = 0;
     UINT32 DescriptorVersion = 0;
 
-    // Since we don't know how many memory regions are there, we intentionally fail the following funciton with EFI_BUFFER_TOO_SMALL
-    // Then it writes the actual values into MapSize, MapKey, DescriptorSize and DescriptorVersion
     EFI_STATUS Status = uefi_call_wrapper(SystemTable->BootServices->GetMemoryMap, 5, &MapSize, NULL, &MapKey, &DescriptorSize, &DescriptorVersion);
-    if (Status != EFI_BUFFER_TOO_SMALL || DescriptorSize == 0)
+
+    if (Status != EFI_BUFFER_TOO_SMALL || DescriptorSize < sizeof(EFI_MEMORY_DESCRIPTOR))
     {
         return EFI_LOAD_ERROR;
     }
 
-    // Leave room for additional descriptors
-    UINTN MapCapacity = MapSize + DescriptorSize * 32;
+    /* Leave room for descriptor changes caused by the allocations below. */
+    if (DescriptorSize > (UINTN)-1 / 64 || MapSize > (UINTN)-1 - DescriptorSize * 64)
+    {
+        return EFI_OUT_OF_RESOURCES;
+    }
 
-    EFI_MEMORY_DESCRIPTOR* MemoryMap = NULL;
-
-    Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePool, 3, EfiLoaderData, MapCapacity, (VOID**)&MemoryMap);
+    *RawMapCapacity = MapSize + DescriptorSize * 64;
+    Status = uefi_call_wrapper( SystemTable->BootServices->AllocatePool, 3, EfiLoaderData, *RawMapCapacity, (VOID**)RawMap);
     if (EFI_ERROR(Status))
     {
         return Status;
     }
 
-    // Retry if the memory map changes before ExitBootServices
-    for (UINTN Attempt = 0; Attempt < 5; Attempt++)
+    /* sizeof is the smallest legal descriptor stride, so this overestimates count safely. */
+    UINTN Capacity = *RawMapCapacity / sizeof(EFI_MEMORY_DESCRIPTOR) + 64;
+    if (Capacity > (UINTN)-1 / sizeof(struct nyos_memory_map_entry))
     {
-        // ensure UEFI always knows the full capacity of the buffer
-        MapSize = MapCapacity;
+        return EFI_OUT_OF_RESOURCES;
+    }
 
-        Status = uefi_call_wrapper(SystemTable->BootServices->GetMemoryMap, 5, &MapSize, MemoryMap, &MapKey, &DescriptorSize, &DescriptorVersion);
+    UINTN BufferBytes = Capacity * sizeof(struct nyos_memory_map_entry);
+    if (BufferBytes > (UINTN)-1 - (EFI_PAGE_SIZE - 1))
+    {
+        return EFI_OUT_OF_RESOURCES;
+    }
+
+    UINTN Pages = (BufferBytes + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
+    EFI_PHYSICAL_ADDRESS MapAddress = 0;
+    Status = AllocatePagesBelow4G(SystemTable, Pages, EfiLoaderData, &MapAddress);
+    if (EFI_ERROR(Status))
+    {
+        return Status;
+    }
+
+    *NormalizedMap = (struct nyos_memory_map_entry*)(UINTN)MapAddress;
+    *NormalizedMapCapacity = Capacity;
+    SetMem(*NormalizedMap, Pages * EFI_PAGE_SIZE, 0);
+
+    return EFI_SUCCESS;
+}
+
+static UINT32 UefiMemoryTypeToNyos(UINT32 UefiType)
+{
+    switch (UefiType)
+    {
+        case EfiLoaderCode:
+        case EfiLoaderData:
+            return NYOS_MEMORY_BOOTLOADER_RECLAIMABLE;
+
+        case EfiBootServicesCode:
+        case EfiBootServicesData:
+        case EfiConventionalMemory:
+            return NYOS_MEMORY_USABLE;
+
+        case EfiACPIReclaimMemory:
+            return NYOS_MEMORY_ACPI_RECLAIMABLE;
+
+        case EfiACPIMemoryNVS:
+            return NYOS_MEMORY_ACPI_NVS;
+
+        case EfiUnusableMemory:
+            return NYOS_MEMORY_BAD;
+
+        case EfiReservedMemoryType:
+        case EfiRuntimeServicesCode:
+        case EfiRuntimeServicesData:
+        case EfiMemoryMappedIO:
+        case EfiMemoryMappedIOPortSpace:
+        case EfiPalCode:
+        default:
+            return NYOS_MEMORY_RESERVED;
+    }
+}
+
+static BOOLEAN AppendNyosMemoryEntry(struct nyos_memory_map_entry* Entries, UINTN Capacity, UINTN* Count, UINT64 Base, UINT64 Length, UINT32 Type, UINT64 Attributes)
+{
+    if (Length == 0)
+    {
+        return TRUE;
+    }
+
+    if (*Count != 0)
+    {
+        struct nyos_memory_map_entry* Previous = &Entries[*Count - 1];
+        if (Previous->type == Type && Previous->attributes == Attributes && Previous->base <= ~((UINT64)0) - Previous->length && Previous->base + Previous->length == Base)
+        {
+            if (Length > ~((UINT64)0) - Previous->length)
+            {
+                return FALSE;
+            }
+            Previous->length += Length;
+            return TRUE;
+        }
+    }
+
+    if (*Count == Capacity)
+    {
+        return FALSE;
+    }
+
+    Entries[*Count].base = Base;
+    Entries[*Count].length = Length;
+    Entries[*Count].type = Type;
+    Entries[*Count].reserved = 0;
+    Entries[*Count].attributes = Attributes;
+    ++(*Count);
+    return TRUE;
+}
+
+/*
+    Convert EFI descriptors into the common NYOS map and reserve the kernel.
+    The kernel allocation is overlaid as KERNEL_AND_MODULES instead of being
+    reported as generic bootloader-reclaimable memory.
+*/
+
+static EFI_STATUS NormalizeUefiMemoryMap(EFI_MEMORY_DESCRIPTOR* RawMap, UINTN RawMapSize, UINTN DescriptorSize, struct nyos_memory_map_entry* Output, UINTN OutputCapacity, UINTN* OutputCount, UINT64 KernelBase, UINT64 KernelSize)
+{
+    if (DescriptorSize < sizeof(EFI_MEMORY_DESCRIPTOR) || DescriptorSize == 0 || RawMapSize % DescriptorSize != 0 || KernelSize == 0 || KernelSize > ~((UINT64)0) - KernelBase)
+    {
+        return EFI_LOAD_ERROR;
+    }
+
+    UINTN DescriptorCount = RawMapSize / DescriptorSize;
+    UINT64 KernelEnd = KernelBase + KernelSize;
+    UINT64 KernelCovered = 0;
+    UINTN Count = 0;
+    UINT64 PreviousDescriptorEnd = 0;
+
+    for (UINTN i = 0; i < DescriptorCount; ++i)
+    {
+        EFI_MEMORY_DESCRIPTOR* Descriptor = (EFI_MEMORY_DESCRIPTOR*)((UINT8*)RawMap + i * DescriptorSize);
+
+        if (Descriptor->NumberOfPages > ~((UINT64)0) / EFI_PAGE_SIZE)
+        {
+            return EFI_LOAD_ERROR;
+        }
+
+        UINT64 Base = Descriptor->PhysicalStart;
+        UINT64 Length = Descriptor->NumberOfPages * EFI_PAGE_SIZE;
+        if (Length == 0)
+        {
+            continue;
+        }
+        if (Length > ~((UINT64)0) - Base)
+        {
+            return EFI_LOAD_ERROR;
+        }
+
+        UINT64 End = Base + Length;
+        if (Base < PreviousDescriptorEnd)
+        {
+            return EFI_LOAD_ERROR;
+        }
+        PreviousDescriptorEnd = End;
+
+        UINT32 Type = UefiMemoryTypeToNyos(Descriptor->Type);
+        UINT64 Attributes = Descriptor->Attribute;
+
+        if (Base < KernelEnd && KernelBase < End)
+        {
+            if (Descriptor->Type != EfiLoaderData &&
+                Descriptor->Type != EfiLoaderCode)
+            {
+                return EFI_LOAD_ERROR;
+            }
+
+            UINT64 OverlapBase = Base > KernelBase ? Base : KernelBase;
+            UINT64 OverlapEnd = End < KernelEnd ? End : KernelEnd;
+
+            if (!AppendNyosMemoryEntry(Output, OutputCapacity, &Count, Base, OverlapBase - Base, Type, Attributes) ||
+                !AppendNyosMemoryEntry(Output, OutputCapacity, &Count, OverlapBase, OverlapEnd - OverlapBase, NYOS_MEMORY_KERNEL_AND_MODULES, Attributes) ||
+                !AppendNyosMemoryEntry(Output, OutputCapacity, &Count, OverlapEnd, End - OverlapEnd, Type, Attributes))
+            {
+                return EFI_OUT_OF_RESOURCES;
+            }
+
+            KernelCovered += OverlapEnd - OverlapBase;
+        }
+        else if (!AppendNyosMemoryEntry(Output, OutputCapacity, &Count, Base, Length, Type, Attributes))
+        {
+            return EFI_OUT_OF_RESOURCES;
+        }
+    }
+
+    if (KernelCovered != KernelSize)
+    {
+        return EFI_LOAD_ERROR;
+    }
+
+    *OutputCount = Count;
+    return EFI_SUCCESS;
+}
+
+/*
+    Get the final firmware map, normalize it, and immediately exit boot services.
+    No allocations or other boot-service calls occur between GetMemoryMap and
+    ExitBootServices. If the map key becomes stale, retrieve and normalize again.
+*/
+
+EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DESCRIPTOR* RawMap, UINTN RawMapCapacity, struct nyos_memory_map_entry* NormalizedMap, UINTN NormalizedMapCapacity, struct nyos_boot_info* BootInfo, UINT64 KernelBase, UINT64 KernelSize)
+{
+    for (UINTN Attempt = 0; Attempt < 5; ++Attempt)
+    {
+        UINTN MapSize = RawMapCapacity;
+        UINTN MapKey = 0;
+        UINTN DescriptorSize = 0;
+        UINT32 DescriptorVersion = 0;
+
+        EFI_STATUS Status = uefi_call_wrapper(SystemTable->BootServices->GetMemoryMap, 5, &MapSize, RawMap, &MapKey, &DescriptorSize, &DescriptorVersion);
         if (EFI_ERROR(Status))
         {
             return Status;
         }
+
+        UINTN EntryCount = 0;
+        Status = NormalizeUefiMemoryMap(RawMap, MapSize, DescriptorSize, NormalizedMap, NormalizedMapCapacity, &EntryCount, KernelBase, KernelSize);
+        if (EFI_ERROR(Status))
+        {
+            return Status;
+        }
+
+        BootInfo->magic = NYOS_BOOT_INFO_MAGIC;
+        BootInfo->version = NYOS_BOOT_INFO_VERSION;
+        BootInfo->size = sizeof(*BootInfo);
+        BootInfo->firmware_type = NYOS_FIRMWARE_UEFI;
+        BootInfo->flags = 0;
+        BootInfo->memory_map_address = (UINT64)(UINTN)NormalizedMap;
+        BootInfo->memory_map_entry_count = EntryCount;
+        BootInfo->kernel_physical_base = KernelBase;
+        BootInfo->kernel_virtual_base = KernelBase;
+        BootInfo->kernel_size = KernelSize;
+        BootInfo->initramfs_address = 0;
+        BootInfo->initramfs_size = 0;
+        BootInfo->framebuffer.address = 0;
+        BootInfo->framebuffer.width = 0;
+        BootInfo->framebuffer.height = 0;
+        BootInfo->framebuffer.pitch = 0;
+        BootInfo->framebuffer.pixel_format = NYOS_FRAMEBUFFER_PIXEL_FORMAT_UNKNOWN;
 
         Status = uefi_call_wrapper(SystemTable->BootServices->ExitBootServices, 2, ImageHandle, MapKey);
         if (!EFI_ERROR(Status))
@@ -463,9 +784,8 @@ EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* S
     return EFI_ABORTED;
 }
 
-
 /*
-    Function to witch to our own page tables and stack, then jump to the kernel.
+    Function to switch to our own page tables and stack, then jump to the kernel.
     This function will not jump back to where it was called from.
     The page tables identity map the first 4 GB, so the kernel's physical address is also its virtual address.
     Input: The page tables address, the stack top and the entry point.
@@ -473,24 +793,26 @@ EFI_STATUS ExitBootServicesAndGetMap(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* S
 */
 
 __attribute__((noreturn))
-void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint)
+void JumpToKernel(UINT64 PageTableAddress, UINT64 StackTop, UINT64 EntryPoint, UINT64 BootInfoAddress)
 {
     __asm__ __volatile__
     (
         "cli\n"
-        "mov %0, %%cr3\n"  // Set the control register to out PML4 physical address
-        "mov %1, %%rsp\n"  // Set the stack pointer
-        "andq $-16, %%rsp\n"  // Align rsp down to a 16 bit boundary
-        "subq $8, %%rsp\n"  // Fake the stack alignment of a call instruction so instructions in kernel_main don't trigger a General Protection Fault
-        "xorq %%rbp, %%rbp\n"
-        "cld\n"  // DF must be 0 before entering any C function
-        "jmp *%2\n"  // jump to EntryPoint
+        "mov %0, %%cr3\n"
+        "mov %1, %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "subq $8, %%rsp\n"
+        "movq $0, (%%rsp)\n"
+        "cld\n"
+        "mov %3, %%rdi\n"
+        "jmp *%2\n"
         :
-        : "r"(PageTableAddress), "r"(StackTop), "r"(EntryPoint)  
-        : "memory"
+        : "r"(PageTableAddress), "r"(StackTop),
+          "r"(EntryPoint), "r"(BootInfoAddress)
+        : "rdi", "memory"
     );
 
-    __builtin_unreachable();  // Trigger UB if executable reaches this
+    __builtin_unreachable();
 }
 
 /*
