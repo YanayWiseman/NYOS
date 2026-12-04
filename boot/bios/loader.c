@@ -1,5 +1,7 @@
 #include "../include/nyos/nyos_boot_info.h"
 #include <stdint.h>
+#include "limine.h"
+#include "memory.h"
 
 extern void bios_enter_long_mode(uint32_t pml4, uint64_t entry, uint64_t stack_top, uint32_t boot_info_address);
 extern void bios_outb(uint16_t port, uint8_t value);
@@ -72,6 +74,7 @@ static uint64_t read_le64(const uint8_t* p)
 {
     return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
 }
+
 
 
 /*
@@ -481,7 +484,7 @@ static uint64_t build_nyos_memory_map(struct nyos_memory_map_entry* output, uint
     }
 
     /* The BIOS loader owns the first MiB regardless of E820's RAM report. */
-    ranges[range_count++] = (struct nyos_boot_range) {0, 0x100000, 0, NYOS_MEMORY_RESERVED, 10;
+    ranges[range_count++] = (struct nyos_boot_range) {0, 0x100000, 0, NYOS_MEMORY_RESERVED, 10};
 
     uint32_t allocation_count = 0;
     const struct memory_allocation* allocations = memory_allocations(&allocation_count);
