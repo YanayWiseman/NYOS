@@ -1,5 +1,5 @@
 #include <stdint.h>
-#include "../include/nyos/nyos_boot_info.h"
+#include "../boot/include/nyos/nyos_boot_info.h"
 
 // Write one character to QEMU's debug console.
 static void DebugPutChar(char Character)

@@ -23,9 +23,9 @@ def run(*args):
 
 def build_kernel(output):
     run("gcc", "-ffreestanding", "-fno-pie", "-fno-stack-protector",
-        "-mno-red-zone", "-c", "boot/uefi/kernel.c", "-o", output / "kernel.o")
+        "-mno-red-zone", "-c", "kernel/kernel.c", "-o", output / "kernel.o")
     kernel = output / "kernel.elf"
-    run("ld", "-nostdlib", "-T", "boot/uefi/kernel.ld", "-o", kernel,
+    run("ld", "-nostdlib", "-T", "kernel/kernel.ld", "-o", kernel,
         output / "kernel.o")
     return kernel
 
