@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "gdt.h"
 #include "idt.h"
 #include "../../debug.h"
 
@@ -37,21 +38,23 @@ extern void (*const vector_stubs[IDT_ENTRY_COUNT])(void);
 
 void idt_init(void)
 {
-    uint16_t code_selector;
-    __asm__ volatile("mov %%cs, %0" : "=r"(code_selector));
-
     for (unsigned int vector = 0; vector < IDT_ENTRY_COUNT; ++vector)
     {
         uintptr_t handler = (uintptr_t)vector_stubs[vector];
         idt[vector] = (struct idt_gate)
         {
             .offset_low = (uint16_t)handler,
-            .code_selector = code_selector,
+            .code_selector = KERNEL_CODE,
             .attributes = PRESENT_KERNEL_INTERRUPT_GATE,
             .offset_middle = (uint16_t)(handler >> 16),
             .offset_high = (uint32_t)(handler >> 32)
         };
     }
+
+    idt[8].ist = DOUBLE_FAULT_IST;
+#ifdef NYX_TEST_STACK_SWITCH
+    idt[254].ist = idt[8].ist;
+#endif
 
     const struct idt_pointer pointer =
     {
@@ -126,6 +129,10 @@ static void write_hex(uint64_t value)
 _Noreturn void exception_handler(unsigned int vector, uint64_t rip,
                                  const uint64_t* error_code, uint64_t cr2)
 {
+#ifdef NYX_TEST_STACK_SWITCH
+    if (vector == 254 && on_double_fault_stack(&rip))
+        debug_write("NYX: IST1 stack confirmed.\r\n");
+#endif
     debug_write("NYX: ");
     debug_write(vector_name(vector));
     debug_write(" (vector ");

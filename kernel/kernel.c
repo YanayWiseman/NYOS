@@ -1,6 +1,7 @@
 #include "../boot/include/nyos/nyos_boot_info.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
+#include "arch/x86_64/gdt.h"
 #include "debug.h"
 
 _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
@@ -56,6 +57,7 @@ _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
     debug_write("NYX: BootInfo validated successfully!\r\n");
     debug_write(handoff_message);
 
+    gdt_init();
     idt_init();
     debug_write("NYX: IDT installed.\r\n");
 
@@ -65,6 +67,8 @@ _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
     // Both boot paths leave the first address above 4 GiB unmapped.
     __asm__ volatile("nyx_test_rip: movb (%0), %%al"
                      : : "r"(UINT64_C(0x100000000)) : "rax", "memory");
+#elif defined(NYX_TEST_STACK_SWITCH)
+    __asm__ volatile("int $254\nnyx_test_rip:");
 #elif defined(NYX_TEST_UNEXPECTED_INTERRUPT)
     // A software interrupt saves the address immediately after INT.
     __asm__ volatile("int $255\nnyx_test_rip:");

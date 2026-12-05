@@ -25,7 +25,7 @@ def build_kernel(output, *, defines=()):
     flags = ["-ffreestanding", "-fno-pie", "-fno-stack-protector",
              "-mno-red-zone", "-mgeneral-regs-only"]
     flags.extend(f"-D{define}" for define in defines)
-    for source in ("kernel", "debug", "arch/x86_64/idt"):
+    for source in ("kernel", "debug", "arch/x86_64/gdt", "arch/x86_64/idt"):
         obj = output / (Path(source).name + ".o")
         run("gcc", *flags, "-c", f"kernel/{source}.c", "-o", obj)
         objects.append(obj)

@@ -11,6 +11,8 @@ from boot_test_support import build_kernel, run_firmware_tests
 
 
 PROBES = {
+    "stack-switch": ("NYX: IST1 stack confirmed.\n"
+                     "NYX: Unexpected interrupt (vector 254), RIP={rip}"),
     "invalid-opcode": "NYX: Invalid opcode (vector 6), RIP={rip}",
     "page-fault": ("NYX: Page fault (vector 14), RIP={rip}, "
                    "error=0x0000000000000000, CR2=0x0000000100000000"),

@@ -21,6 +21,10 @@ SECTIONS
     .data ALIGN(0x1000) :
     {
         *(.data .data.*)
+    } :data
+
+    .bss ALIGN(0x1000) (NOLOAD) :
+    {
         *(COMMON)
         *(.bss .bss.*)
     } :data
