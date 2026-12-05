@@ -388,7 +388,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     
     // Clear the entire allocated region
     // This also takes care of the zero initialized parts of segments
-    SetMem((VOID*)(UINTN)MinAddress, (UINTN)AllocationSize, 0);
+    uefi_call_wrapper(SystemTable->BootServices->SetMem, 3, (VOID*)(UINTN)MinAddress, (UINTN)AllocationSize, 0);
 
     // Reset the program header pointer
     ProgramHeaders = (Elf64_Phdr*)((UINT8*)KernelBuffer + ElfHeader->e_phoff);
@@ -399,7 +399,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         if (ProgramHeaders->p_type == PT_LOAD)
         {
             // Copy the segment's file contents to its destination.
-            CopyMem((VOID*)(UINTN)ProgramHeaders->p_paddr, (UINT8*)KernelBuffer + ProgramHeaders->p_offset, (UINTN)ProgramHeaders->p_filesz);
+            uefi_call_wrapper(SystemTable->BootServices->CopyMem, 3, (VOID*)(UINTN)ProgramHeaders->p_paddr, (UINT8*)KernelBuffer + ProgramHeaders->p_offset, (UINTN)ProgramHeaders->p_filesz);
         }
         ProgramHeaders++;
     }
@@ -423,7 +423,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
         Fail(SystemTable, L"Failed to allocate page tables below 4 GB!\r\n");
     }
 
-    SetMem((VOID*)(UINTN)PageTablesAddress, 6 * EFI_PAGE_SIZE, 0);
+    uefi_call_wrapper(SystemTable->BootServices->SetMem, 3, (VOID*)(UINTN)PageTablesAddress, 6 * EFI_PAGE_SIZE, 0);
 
     UINT64* PML4 = (UINT64*)(UINTN)PageTablesAddress;
     UINT64* PDPT = (UINT64*)(UINTN)(PageTablesAddress + EFI_PAGE_SIZE);
@@ -473,7 +473,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable
     }
 
     struct nyos_boot_info* BootInfo = (struct nyos_boot_info*)(UINTN)BootInfoAddress;
-    SetMem(BootInfo, sizeof(*BootInfo), 0);
+    uefi_call_wrapper(SystemTable->BootServices->SetMem, 3, BootInfo, sizeof(*BootInfo), 0);
 
     // Allocate both memory-map buffers before the final GetMemoryMap/ExitBootServices pair.
     EFI_MEMORY_DESCRIPTOR* RawMemoryMap = NULL;
@@ -589,7 +589,8 @@ EFI_STATUS PrepareMemoryMapBuffers(EFI_SYSTEM_TABLE* SystemTable, EFI_MEMORY_DES
 
     *NormalizedMap = (struct nyos_memory_map_entry*)(UINTN)MapAddress;
     *NormalizedMapCapacity = Capacity;
-    SetMem(*NormalizedMap, Pages * EFI_PAGE_SIZE, 0);
+    
+    uefi_call_wrapper(SystemTable->BootServices->SetMem, 3, *NormalizedMap, Pages * EFI_PAGE_SIZE, 0);
 
     return EFI_SUCCESS;
 }
