@@ -11,8 +11,8 @@ import time
 
 
 KERNEL_MARKERS = (
-    "NYOS: Kernel entry reached!",
-    "NYOS: BootInfo validated successfully!",
+    "NYX: Kernel entry reached!",
+    "NYX: BootInfo validated successfully!",
 )
 BOOT_TIMEOUT = 20
 
@@ -22,11 +22,15 @@ def run(*args):
 
 
 def build_kernel(output):
-    run("gcc", "-ffreestanding", "-fno-pie", "-fno-stack-protector",
-        "-mno-red-zone", "-c", "boot/uefi/kernel.c", "-o", output / "kernel.o")
+    objects = []
+    for source in ("kernel", "debug"):
+        obj = output / f"{source}.o"
+        run("gcc", "-ffreestanding", "-fno-pie", "-fno-stack-protector",
+            "-mno-red-zone", "-c", f"kernel/{source}.c", "-o", obj)
+        objects.append(obj)
+
     kernel = output / "kernel.elf"
-    run("ld", "-nostdlib", "-T", "boot/uefi/kernel.ld", "-o", kernel,
-        output / "kernel.o")
+    run("ld", "-nostdlib", "-T", "kernel/kernel.ld", "-o", kernel, *objects)
     return kernel
 
 
@@ -114,10 +118,11 @@ def test_boot(name, output, qemu_args, markers):
             deadline = time.monotonic() + BOOT_TIMEOUT
             while time.monotonic() < deadline:
                 log = debug_log.read_text(errors="replace")
-                if "NYOS ERROR:" in log:
+                if "NYX ERROR:" in log:
                     reason = "kernel reported a BootInfo error"
                     break
                 if markers_in_order(log, markers):
+                    print(log, end="", flush=True)
                     print(f"PASS {name}: kernel reached and BootInfo validated", flush=True)
                     return True
                 if qemu.poll() is not None:
@@ -155,7 +160,7 @@ def main():
             "BIOS", output,
             ["-machine", "pc", "-boot", "c", "-drive", f"if=ide,format=raw,file={bios_image}"],
             ("NYOS BootInfo ready; entries:", "Jumping to kernel with RDI=BootInfo",
-             *KERNEL_MARKERS),
+             *KERNEL_MARKERS, "NYX: BIOS handoff successful!"),
         )
         uefi_passed = test_boot(
             "UEFI", output,
@@ -164,7 +169,7 @@ def main():
              "-drive", f"if=pflash,format=raw,file={output / 'vars.fd'}",
              "-drive", f"format=raw,file=fat:rw:{esp}"],
             ("UEFI: Boot Services exited!", "UEFI: Jumping to kernel!",
-             *KERNEL_MARKERS, "NYOS: UEFI handoff successful!"),
+             *KERNEL_MARKERS, "NYX: UEFI handoff successful!"),
         )
     return 0 if bios_passed and uefi_passed else 1
 
