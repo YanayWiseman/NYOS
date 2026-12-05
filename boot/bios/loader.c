@@ -1,7 +1,9 @@
-#include "limine.h"
+#include "../include/nyos/nyos_boot_info.h"
 #include <stdint.h>
+#include "limine.h"
+#include "memory.h"
 
-extern void bios_enter_long_mode(uint32_t pml4, uint64_t entry, uint64_t stack_top);
+extern void bios_enter_long_mode(uint32_t pml4, uint64_t entry, uint64_t stack_top, uint32_t boot_info_address);
 extern void bios_outb(uint16_t port, uint8_t value);
 extern _Noreturn void bios_halt(void);
 
@@ -74,6 +76,7 @@ static uint64_t read_le64(const uint8_t* p)
 }
 
 
+
 /*
     Loads a static x86-64 ELF.
     Input: File bytes, size, image output pointer.
@@ -129,11 +132,13 @@ static uint32_t elf64_load(const uint8_t* file, uint32_t size, struct elf64_imag
 
         uint64_t offset = read_le64(ph + 8);
         uint64_t vaddr = read_le64(ph + 16);
+        uint64_t paddr = read_le64(ph + 24);
         uint64_t filesz = read_le64(ph + 32);
         uint64_t memsz = read_le64(ph + 40);
         uint64_t align = read_le64(ph + 48);
-
-        if (filesz > memsz || offset > size || filesz > size - offset || memsz > UINT64_MAX - vaddr)
+        
+        if (filesz > memsz || offset > size || filesz > size - offset || memsz > UINT64_MAX - vaddr || paddr != vaddr ||
+            vaddr >= UINT64_C(0x100000000) || memsz > UINT64_C(0x100000000) - vaddr)
         {
             return 0;
         }
@@ -167,19 +172,19 @@ static uint32_t elf64_load(const uint8_t* file, uint32_t size, struct elf64_imag
         return 0;
     }
 
-        uint64_t span = last_end - virtual_base;
+    uint64_t span = last_end - virtual_base;
     if (span > UINT32_MAX - 4095u)
     {
         return 0;
     }
 
     uint32_t pages = ((uint32_t)span + 4095u) / 4096u;
-    uint32_t physical_base = memory_alloc_pages(pages);
-    if (physical_base == 0)
+    if (virtual_base > UINT32_MAX || !memory_alloc_pages_at((uint32_t)virtual_base, pages))
     {
         return 0;
     }
 
+    uint32_t physical_base = (uint32_t)virtual_base;
     uint32_t image_size = pages * 4096u;
     uint8_t* target = (uint8_t*)(uintptr_t)physical_base;
 
@@ -291,11 +296,34 @@ bool bios_map_page(uint32_t root, uint64_t virt, uint32_t phys, uint64_t flags)
 }
 
 /*
+    Identity-map a page-aligned physical range.
+    Input: Page-table root, physical base, byte length, page flags.
+    Output: True if every page was mapped successfully.
+*/
+static bool map_identity_range(uint32_t root, uint32_t base, uint32_t length, uint64_t flags)
+{
+    if (length == 0 || (base & 0xFFFu) != 0 || (length & 0xFFFu) != 0 || (uint64_t)base + length > UINT64_C(0x100000000))
+    {
+        return false;
+    }
+
+    for (uint64_t address = base; address < (uint64_t)base + length; address += PAGE_SIZE)
+    {
+        if (!bios_map_page(root, address, (uint32_t)address, flags))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
     Builds the handoff page tables.
     Input: Validated ELF file and loaded image.
     Output: PML4 physical address, or zero on failure.
 */
-static uint32_t build_page_tables(const uint8_t* file, const struct elf64_image* image)
+static uint32_t build_page_tables(const uint8_t* file, const struct elf64_image* image, uint32_t boot_info_address, uint32_t memory_map_address, uint32_t memory_map_bytes, uint32_t stack_address, uint32_t stack_bytes)
 {
     uint32_t root = allocate_page_table();
     if (root == 0)
@@ -361,9 +389,202 @@ static uint32_t build_page_tables(const uint8_t* file, const struct elf64_image*
         }
     }
 
+    /* These objects must remain readable after the kernel entry jump. */
+    if (!map_identity_range(root, boot_info_address, 4096u, PAGE_WRITE | PAGE_NX) ||
+        !map_identity_range(root, memory_map_address, memory_map_bytes, PAGE_WRITE | PAGE_NX) ||
+        !map_identity_range(root, stack_address, stack_bytes, PAGE_WRITE | PAGE_NX))
+    {
+        return 0;
+    }
+
     return root;
 }
 
+
+#define BIOS_E820_MAX_ENTRIES 64u
+#define NYOS_BOOT_MAX_RANGES (BIOS_E820_MAX_ENTRIES + MEMORY_MAX_ALLOCATIONS + 2u)
+#define NYOS_BOOT_MAX_MAP_ENTRIES (2u * NYOS_BOOT_MAX_RANGES)
+
+struct nyos_boot_range
+{
+    uint64_t begin;
+    uint64_t end;
+    uint64_t attributes;
+    uint32_t type;
+    uint32_t priority;
+};
+
+/*
+    Convert E820 plus bootloader reservations into the shared NYOS map.
+    The output is sorted, non-overlapping, page-granular, and uses byte lengths.
+*/
+static uint64_t build_nyos_memory_map(struct nyos_memory_map_entry* output, uint64_t output_capacity, const struct e820_entry* e820, uint32_t e820_count, const struct elf64_image* image)
+{
+    struct nyos_boot_range ranges[NYOS_BOOT_MAX_RANGES];
+    uint32_t range_count = 0;
+
+    for (uint32_t i = 0; i < e820_count; ++i)
+    {
+        if (e820[i].length == 0 || e820[i].length > UINT64_MAX - e820[i].base)
+        {
+            continue;
+        }
+
+        uint64_t begin = e820[i].base;
+        uint64_t end = begin + e820[i].length;
+        uint32_t type;
+        uint32_t priority;
+
+        switch (e820[i].type)
+        {
+            case 1:
+                type = NYOS_MEMORY_USABLE;
+                priority = 1;
+                if (begin > UINT64_MAX - 0xFFFu)
+                {
+                    continue;
+                }
+                begin = (begin + 0xFFFu) & ~UINT64_C(0xFFF);
+                end &= ~UINT64_C(0xFFF);
+                break;
+            case 3:
+                type = NYOS_MEMORY_ACPI_RECLAIMABLE;
+                priority = 5;
+                begin &= ~UINT64_C(0xFFF);
+                if (end > UINT64_MAX - 0xFFFu) return 0;
+                end = (end + 0xFFFu) & ~UINT64_C(0xFFF);
+                break;
+            case 4:
+                type = NYOS_MEMORY_ACPI_NVS;
+                priority = 6;
+                begin &= ~UINT64_C(0xFFF);
+                if (end > UINT64_MAX - 0xFFFu) return 0;
+                end = (end + 0xFFFu) & ~UINT64_C(0xFFF);
+                break;
+            case 5:
+                type = NYOS_MEMORY_BAD;
+                priority = 12;
+                begin &= ~UINT64_C(0xFFF);
+                if (end > UINT64_MAX - 0xFFFu) return 0;
+                end = (end + 0xFFFu) & ~UINT64_C(0xFFF);
+                break;
+            default:
+                type = NYOS_MEMORY_RESERVED;
+                priority = 8;
+                begin &= ~UINT64_C(0xFFF);
+                if (end > UINT64_MAX - 0xFFFu) return 0;
+                end = (end + 0xFFFu) & ~UINT64_C(0xFFF);
+                break;
+        }
+
+        if (begin < end)
+        {
+            ranges[range_count++] = (struct nyos_boot_range) {begin, end, e820[i].attributes, type, priority};
+        }
+    }
+
+    /* The BIOS loader owns the first MiB regardless of E820's RAM report. */
+    ranges[range_count++] = (struct nyos_boot_range) {0, 0x100000, 0, NYOS_MEMORY_RESERVED, 10};
+
+    uint32_t allocation_count = 0;
+    const struct memory_allocation* allocations = memory_allocations(&allocation_count);
+    for (uint32_t i = 0; i < allocation_count; ++i)
+    {
+        uint64_t begin = allocations[i].base;
+        uint64_t end = begin + allocations[i].length;
+        ranges[range_count++] = (struct nyos_boot_range) {begin, end, 0, NYOS_MEMORY_BOOTLOADER_RECLAIMABLE, 11};
+    }
+
+    /* The kernel reservation overrides the generic bootloader allocation. */
+    ranges[range_count++] = (struct nyos_boot_range) {image->physical_base, (uint64_t)image->physical_base + image->size, 0, NYOS_MEMORY_KERNEL_AND_MODULES, 13};
+
+    uint64_t output_count = 0;
+    uint64_t cursor = 0;
+
+    for (;;)
+    {
+        uint64_t next = UINT64_MAX;
+        uint32_t best_priority = 0;
+        uint32_t best_type = NYOS_MEMORY_RESERVED;
+        uint64_t best_attributes = 0;
+
+        for (uint32_t i = 0; i < range_count; ++i)
+        {
+            const struct nyos_boot_range* range = &ranges[i];
+
+            if (cursor < range->begin)
+            {
+                if (range->begin < next)
+                {
+                    next = range->begin;
+                }
+            }
+            else if (cursor < range->end)
+            {
+                if (range->end < next)
+                {
+                    next = range->end;
+                }
+                if (range->priority > best_priority)
+                {
+                    best_priority = range->priority;
+                    best_type = range->type;
+                    best_attributes = range->attributes;
+                }
+            }
+        }
+
+        if (next == UINT64_MAX)
+        {
+            break;
+        }
+
+        if (best_priority != 0 && cursor < next)
+        {
+            if (best_type == NYOS_MEMORY_BOOTLOADER_RECLAIMABLE || best_type == NYOS_MEMORY_KERNEL_AND_MODULES)
+            {
+                for (uint32_t i = 0; i < e820_count; ++i)
+                {
+                    uint64_t e820_end = e820[i].base + e820[i].length;
+                    if (e820[i].type == 1 && e820[i].base <= cursor && cursor < e820_end)
+                    {
+                        best_attributes = e820[i].attributes;
+                        break;
+                    }
+                }
+            }
+
+            if (output_count != 0)
+            {
+                struct nyos_memory_map_entry* previous = &output[output_count - 1];
+                if (previous->type == best_type && previous->attributes == best_attributes && previous->base + previous->length == cursor)
+                {
+                    previous->length += next - cursor;
+                }
+                else
+                {
+                    if (output_count == output_capacity)
+                    {
+                        return 0;
+                    }
+                    output[output_count++] = (struct nyos_memory_map_entry) {cursor, next - cursor, best_type, 0, best_attributes};
+                }
+            }
+            else
+            {
+                if (output_count == output_capacity)
+                {
+                    return 0;
+                }
+                output[output_count++] = (struct nyos_memory_map_entry) {cursor, next - cursor, best_type, 0, best_attributes};
+            }
+        }
+
+        cursor = next;
+    }
+
+    return output_count;
+}
 
 /*
 	Runs the BIOS loader.
@@ -479,8 +700,33 @@ _Noreturn void bios_main(uint32_t map_address, uint32_t entry_count, uint32_t bo
     debug_puts("\nELF64 image bytes: ");
     debug_dec(image.size);
     debug_puts("\nELF64 segments loaded\n");
-    
-    uint32_t pml4 = build_page_tables(destination, &image);
+
+    /*
+        Allocate every object that the NYOS kernel must read after the handoff.
+        The map buffer is sized for the worst-case number of split ranges.
+    */
+    uint32_t boot_info_address = memory_alloc_pages(1);
+    uint32_t memory_map_pages = (uint32_t)((NYOS_BOOT_MAX_MAP_ENTRIES * sizeof(struct nyos_memory_map_entry) + 4095u) / 4096u);
+    uint32_t memory_map_address = memory_alloc_pages(memory_map_pages);
+    uint32_t stack_pages = 16;
+    uint32_t stack_address = memory_alloc_pages(stack_pages);
+
+    if (boot_info_address == 0 || memory_map_address == 0 || stack_address == 0)
+    {
+        debug_puts("Boot protocol allocation failed\n");
+        bios_halt();
+    }
+
+    uint32_t memory_map_bytes = memory_map_pages * 4096u;
+    uint32_t stack_bytes = stack_pages * 4096u;
+
+    if (image.physical_base != image.virtual_base)
+    {
+        debug_puts("V1 requires an identity-mapped kernel\n");
+        bios_halt();
+    }
+
+    uint32_t pml4 = build_page_tables(destination, &image, boot_info_address, memory_map_address, memory_map_bytes, stack_address, stack_bytes);
     if (pml4 == 0)
     {
         debug_puts("Page table build failed\n");
@@ -496,24 +742,48 @@ _Noreturn void bios_main(uint32_t map_address, uint32_t entry_count, uint32_t bo
         bios_halt();
     }
 
-    debug_puts("PML4 at ");
-    debug_hex64(pml4);
-    debug_puts("\nEntry maps to ");
-    debug_hex64(expected);
-    debug_puts("\nPaging tables verified\n");
-    uint64_t stack_top = 0;
-    enum limine_result handoff = limine_prepare(&image, map, entry_count, pml4,
-                                               &stack_top);
-    if (handoff == LIMINE_INVALID)
+struct nyos_memory_map_entry* nyos_map =
+        (struct nyos_memory_map_entry*)(uintptr_t)memory_map_address;
+    uint64_t nyos_map_count = build_nyos_memory_map(
+        nyos_map, NYOS_BOOT_MAX_MAP_ENTRIES, map, entry_count, &image);
+
+    if (nyos_map_count == 0)
     {
-        debug_puts("Limine handoff rejected\n");
+        debug_puts("NYOS memory map construction failed\n");
         bios_halt();
     }
-    if (handoff == LIMINE_READY)
+
+    struct nyos_boot_info* boot_info =
+        (struct nyos_boot_info*)(uintptr_t)boot_info_address;
+    uint8_t* boot_info_bytes = (uint8_t*)boot_info;
+    for (uint32_t i = 0; i < sizeof(*boot_info); ++i)
     {
-        debug_puts("Limine base 3 handoff ready\n");
+        boot_info_bytes[i] = 0;
     }
-    bios_enter_long_mode(pml4, image.entry, stack_top);
+
+    boot_info->magic = NYOS_BOOT_INFO_MAGIC;
+    boot_info->version = NYOS_BOOT_INFO_VERSION;
+    boot_info->size = sizeof(*boot_info);
+    boot_info->firmware_type = NYOS_FIRMWARE_BIOS;
+    boot_info->flags = 0;
+    boot_info->memory_map_address = memory_map_address;
+    boot_info->memory_map_entry_count = nyos_map_count;
+    boot_info->kernel_physical_base = image.physical_base;
+    boot_info->kernel_virtual_base = image.virtual_base;
+    boot_info->kernel_size = image.size;
+    boot_info->initramfs_address = 0;
+    boot_info->initramfs_size = 0;
+
+    debug_puts("NYOS BootInfo ready; entries: ");
+    debug_dec((uint32_t)nyos_map_count);
+    debug_puts("\nPML4 at ");
+    debug_hex64(pml4);
+    debug_puts("\nBootInfo at ");
+    debug_hex64(boot_info_address);
+    debug_puts("\nJumping to kernel with RDI=BootInfo\n");
+
+    uint64_t stack_top = (uint64_t)stack_address + stack_bytes;
+    bios_enter_long_mode(pml4, image.entry, stack_top, boot_info_address);
 
     debug_puts("CPU lacks long mode, NX, or required CPU features\n");
     bios_halt();

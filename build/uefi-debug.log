@@ -1,0 +1,7 @@
+UEFI: efi_main reached!
+UEFI: kernel.elf opened!
+UEFI: Kernel segments loaded!
+UEFI: Page tables created!
+UEFI: About to exit Boot Services!
+UEFI: Boot Services exited!
+UEFI: Jumping to kernel!

@@ -18,6 +18,7 @@ _Static_assert(offsetof(struct e820_entry, type) == 16, "Unexpected E820 type of
 _Static_assert(offsetof(struct e820_entry, attributes) == 20, "Unexpected E820 attributes offset");
 
 bool memory_init(const struct e820_entry* map, uint32_t count);
+bool memory_alloc_pages_at(uint32_t base, uint32_t pages);
 uint32_t memory_alloc_pages(uint32_t pages);
 
 #define MEMORY_MAX_ALLOCATIONS 64
