@@ -5,6 +5,7 @@ KERNEL_ADDRESS = 0x200000;
 PHDRS
 {
     text PT_LOAD FLAGS(5);   /* R-X */
+    data PT_LOAD FLAGS(6);   /* RW- */
 }
 
 SECTIONS
@@ -22,7 +23,7 @@ SECTIONS
         *(.data .data.*)
         *(COMMON)
         *(.bss .bss.*)
-    } :text          /* keep everything in one PT_LOAD for V1 */
+    } :data
 
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

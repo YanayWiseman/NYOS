@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Check IDT installation and exception diagnostics under BIOS and UEFI."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from boot_test_support import build_kernel, run_firmware_tests
+
+
+PROBES = {
+    "invalid-opcode": "NYX: Invalid opcode (vector 6), RIP={rip}",
+    "page-fault": ("NYX: Page fault (vector 14), RIP={rip}, "
+                   "error=0x0000000000000000, CR2=0x0000000100000000"),
+    "unexpected-interrupt": "NYX: Unexpected interrupt (vector 255), RIP={rip}",
+}
+
+
+def expected_diagnostic(kernel, probe):
+    symbols = subprocess.check_output(["nm", kernel], text=True)
+    for line in symbols.splitlines():
+        if line.endswith(" nyx_test_rip"):
+            rip = int(line.split()[0], 16)
+            return PROBES[probe].format(rip=f"0x{rip:016x}")
+    raise ValueError("missing nyx_test_rip in test kernel")
+
+
+def run_idt_test(output, probe):
+    output.mkdir()
+    print(f"Testing IDT {output.name} under BIOS and UEFI...", flush=True)
+    markers = ("NYX: IDT installed.",)
+    if probe is None:
+        kernel = build_kernel(output)
+        result = "IDT installed"
+    else:
+        define = "NYX_TEST_" + probe.upper().replace("-", "_")
+        kernel = build_kernel(output, defines=(define,))
+        markers += (expected_diagnostic(kernel, probe) + "\n",)
+        result = "expected vector and saved RIP confirmed"
+    return run_firmware_tests(output, kernel, result=result, extra_markers=markers)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="With no options, run the install check and all probes.")
+    probes = parser.add_mutually_exclusive_group()
+    for name in PROBES:
+        probes.add_argument(f"--{name}", dest="probe", action="store_const", const=name,
+                            help=f"run only the {name} probe")
+    args = parser.parse_args()
+
+    cases = (args.probe,) if args.probe else (None, *PROBES)
+    with TemporaryDirectory(prefix="nyx-idt-test-") as work:
+        results = [run_idt_test(Path(work) / (probe or "installation"), probe)
+                   for probe in cases]
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"idt-test: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)
