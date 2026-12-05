@@ -11,12 +11,16 @@ from boot_test_support import build_kernel, run_firmware_tests
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--log", action="store_true", help="show debug logs on success")
+    args = parser.parse_args()
     with TemporaryDirectory(prefix="nyos-bootloader-test-") as work:
         output = Path(work)
         print("Building the kernel and both bootloaders...", flush=True)
         kernel = build_kernel(output)
-        passed = run_firmware_tests(output, kernel, result="kernel reached and BootInfo validated")
+        passed = run_firmware_tests(
+            output, kernel, result="kernel reached and BootInfo validated", show_log=args.log
+        )
     return 0 if passed else 1
 
 

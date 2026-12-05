@@ -100,7 +100,7 @@ def markers_in_order(log, markers):
     return True
 
 
-def test_boot(name, output, qemu_args, markers, result):
+def test_boot(name, output, qemu_args, markers, result, *, show_log):
     debug_log = output / f"{name.lower()}-debug.log"
     qemu_log = output / f"{name.lower()}-qemu.log"
     debug_log.touch()
@@ -125,7 +125,8 @@ def test_boot(name, output, qemu_args, markers, result):
                     reason = "kernel reported a BootInfo error"
                     break
                 if markers_in_order(log, markers):
-                    print(log, end="", flush=True)
+                    if show_log:
+                        print(log, end="", flush=True)
                     print(f"PASS {name}: {result}", flush=True)
                     return True
                 if qemu.poll() is not None:
@@ -150,7 +151,7 @@ def test_boot(name, output, qemu_args, markers, result):
     return False
 
 
-def run_firmware_tests(output, kernel, *, result, extra_markers=()):
+def run_firmware_tests(output, kernel, *, result, extra_markers=(), show_log=False):
     bios_image = build_bios(output, kernel)
     esp = build_uefi(output, kernel)
 
@@ -160,6 +161,7 @@ def run_firmware_tests(output, kernel, *, result, extra_markers=()):
         ("NYOS BootInfo ready; entries:", "Jumping to kernel with RDI=BootInfo",
          *KERNEL_MARKERS, "NYX: BIOS handoff successful!", *extra_markers),
         result,
+        show_log=show_log,
     )
     uefi_passed = test_boot(
         "UEFI", output,
@@ -170,5 +172,6 @@ def run_firmware_tests(output, kernel, *, result, extra_markers=()):
         ("UEFI: Boot Services exited!", "UEFI: Jumping to kernel!",
          *KERNEL_MARKERS, "NYX: UEFI handoff successful!", *extra_markers),
         result,
+        show_log=show_log,
     )
     return bios_passed and uefi_passed

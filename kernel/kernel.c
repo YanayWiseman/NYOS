@@ -6,37 +6,37 @@
 
 _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
 {
-    debug_write("NYX: Kernel entry reached!\r\n");
+    debug_writeln("NYX: Kernel entry reached!");
 
     if (boot_info == 0)
     {
-        debug_write("NYX ERROR: BootInfo pointer is NULL!\r\n");
+        debug_writeln("NYX ERROR: BootInfo pointer is NULL!");
         goto Halt;
     }
 
-    debug_write("NYX: BootInfo pointer is not NULL.\r\n");
+    debug_writeln("NYX: BootInfo pointer is not NULL.");
 
     if (boot_info->magic != NYOS_BOOT_INFO_MAGIC)
     {
-        debug_write("NYX ERROR: Invalid BootInfo magic!\r\n");
+        debug_writeln("NYX ERROR: Invalid BootInfo magic!");
         goto Halt;
     }
 
     if (boot_info->version != NYOS_BOOT_INFO_VERSION)
     {
-        debug_write("NYX ERROR: Invalid BootInfo version!\r\n");
+        debug_writeln("NYX ERROR: Invalid BootInfo version!");
         goto Halt;
     }
 
     if (boot_info->size < sizeof(struct nyos_boot_info))
     {
-        debug_write("NYX ERROR: Invalid BootInfo size!\r\n");
+        debug_writeln("NYX ERROR: Invalid BootInfo size!");
         goto Halt;
     }
 
     if (boot_info->memory_map_address == 0 || boot_info->memory_map_entry_count == 0)
     {
-        debug_write("NYX ERROR: Invalid memory map!\r\n");
+        debug_writeln("NYX ERROR: Invalid memory map!");
         goto Halt;
     }
 
@@ -44,22 +44,23 @@ _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
     switch (boot_info->firmware_type)
     {
         case NYOS_FIRMWARE_BIOS:
-            handoff_message = "NYX: BIOS handoff successful!\r\n";
+            handoff_message = "NYX: BIOS handoff successful!";
             break;
         case NYOS_FIRMWARE_UEFI:
-            handoff_message = "NYX: UEFI handoff successful!\r\n";
+            handoff_message = "NYX: UEFI handoff successful!";
             break;
         default:
-            debug_write("NYX ERROR: Invalid firmware type!\r\n");
+            debug_writeln("NYX ERROR: Invalid firmware type!");
             goto Halt;
     }
 
-    debug_write("NYX: BootInfo validated successfully!\r\n");
-    debug_write(handoff_message);
+    debug_writeln("NYX: BootInfo validated successfully!");
+    debug_writeln(handoff_message);
 
     gdt_init();
+    debug_writeln("NYX: GDT and TSS Loaded");
     idt_init();
-    debug_write("NYX: IDT installed.\r\n");
+    debug_writeln("NYX: IDT installed.");
 
 #ifdef NYX_TEST_INVALID_OPCODE
     __asm__ volatile("nyx_test_rip: ud2");

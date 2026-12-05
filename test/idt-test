@@ -29,7 +29,7 @@ def expected_diagnostic(kernel, probe):
     raise ValueError("missing nyx_test_rip in test kernel")
 
 
-def run_idt_test(output, probe):
+def run_idt_test(output, probe, *, show_log):
     output.mkdir()
     print(f"Testing IDT {output.name} under BIOS and UEFI...", flush=True)
     markers = ("NYX: IDT installed.",)
@@ -41,12 +41,15 @@ def run_idt_test(output, probe):
         kernel = build_kernel(output, defines=(define,))
         markers += (expected_diagnostic(kernel, probe) + "\n",)
         result = "expected vector and saved RIP confirmed"
-    return run_firmware_tests(output, kernel, result=result, extra_markers=markers)
+    return run_firmware_tests(
+        output, kernel, result=result, extra_markers=markers, show_log=show_log
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="With no options, run the install check and all probes.")
+    parser.add_argument("--log", action="store_true", help="show debug logs on success")
     probes = parser.add_mutually_exclusive_group()
     for name in PROBES:
         probes.add_argument(f"--{name}", dest="probe", action="store_const", const=name,
@@ -55,7 +58,8 @@ def main():
 
     cases = (args.probe,) if args.probe else (None, *PROBES)
     with TemporaryDirectory(prefix="nyx-idt-test-") as work:
-        results = [run_idt_test(Path(work) / (probe or "installation"), probe)
+        results = [run_idt_test(Path(work) / (probe or "installation"), probe,
+                                show_log=args.log)
                    for probe in cases]
     return 0 if all(results) else 1
 

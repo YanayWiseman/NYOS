@@ -11,3 +11,9 @@ void debug_write(const char* message)
         ++message;
     }
 }
+
+void debug_writeln(const char* message)
+{
+    debug_write(message);
+    debug_write("\r\n");
+}
