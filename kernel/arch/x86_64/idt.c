@@ -109,7 +109,10 @@ static const char* vector_name(unsigned int vector)
     };
 
     if (vector >= 32)
+    {
         return "Unexpected interrupt";
+    }
+
     return names[vector] ? names[vector] : "Reserved vector";
 }
 
@@ -142,6 +145,44 @@ static void write_hex(uint64_t value)
     debug_write(buffer);
 }
 
+// its pretty self explanatory
+static void write_page_fault_reason(uint64_t error_code)
+{
+    // Privilege: Bit 2 (U/S)
+    debug_write((error_code & (1ULL << 2)) ? "user " : "kernel ");
+
+    // Access type: Bit 4 (I/D) or Bit 1 (W/R)
+    if (error_code & (1ULL << 4))
+    {
+        debug_write("instruction fetch, ");
+    }
+    else if (error_code & (1ULL << 1))
+    {
+        debug_write("write, ");
+    }
+    else
+    {
+        debug_write("read, ");
+    }
+
+    // Cause: Bit 0 (P) and Bit 3 (RSVD)
+    if (error_code & (1ULL << 3))
+    {
+        debug_write("reserved bit set");
+
+    }
+    else if (error_code & (1ULL << 0))
+    {
+        debug_write("protection violation");
+
+    }
+    else
+    {
+        debug_write("page not present");
+
+    }
+}
+
 /*
  * The assembly stub passes the saved instruction pointer (RIP) and, when
  * the CPU pushed an error code, a pointer to that code. Zero is a valid
@@ -149,30 +190,47 @@ static void write_hex(uint64_t value)
  * For a page fault, CR2 holds the virtual address the CPU tried to access.
  * All entries currently report the event and halt.
  */
-void exception_handler(unsigned int vector, uint64_t rip, const uint64_t* error_code, uint64_t cr2)
+void exception_handler(struct exception_frame* frame)
 {
 #ifdef NYX_TEST_STACK_SWITCH
     if (vector == 254 && on_double_fault_stack(&rip))
         debug_write("NYX: IST1 stack confirmed.\r\n");
 #endif
-    debug_write("NYX: ");
-    debug_write(vector_name(vector));
-    debug_write(" (vector ");
-    write_vector(vector);
-    debug_write("), RIP=");
-    write_hex(rip);
 
-    if (error_code)
+    if (frame->vector == BREAKPOINT_VECTOR)
+    {
+        debug_write("NYX: Breakpoint (vector 3), RIP=");
+        write_hex(frame->rip);
+        debug_write("\r\n");
+        return; // Return to assembly stub -> restore registers -> iretq
+    }
+
+    debug_write("NYX: ");
+    debug_write(vector_name((unsigned int)frame->vector));
+    debug_write(" (vector ");
+    write_vector((unsigned int)frame->vector);
+    debug_write("), RIP=");
+    write_hex(frame->rip);
+
+    if (frame->has_error_code)
     {
         debug_write(", error=");
-        write_hex(*error_code);
+        write_hex(frame->error_code);
     }
-    if (vector == PAGE_FAULT_VECTOR)
+
+    if (frame->vector == PAGE_FAULT_VECTOR)
     {
+        uint64_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         debug_write(", CR2=");
         write_hex(cr2);
+        if (frame->has_error_code)
+        {
+            debug_write(" (");
+            write_page_fault_reason(frame->error_code);
+            debug_write(")");
+        }
     }
-    
     debug_write("\r\n");
     cpu_halt_forever();
 }
