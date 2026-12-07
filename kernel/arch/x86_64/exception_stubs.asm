@@ -14,13 +14,14 @@ extern exception_handler
 vector_%1:
     mov edi, %1
 %if %1 = 8 || (%1 >= 10 && %1 <= 14) || %1 = 17 || %1 = 21 || %1 = 29 || %1 = 30
-    mov rdx, rsp
-    mov rsi, [rsp + 8]
+    ; CPU already pushed error_code
+    push qword 1          ; has_error_code = 1
 %else
-    xor edx, edx
-    mov rsi, [rsp]
+    push qword 0          ; dummy error_code = 0
+    push qword 0          ; has_error_code = 0
 %endif
-    jmp fatal_entry
+    push qword %1         ; vector number
+    jmp common_stub
 %endmacro
 
 %assign vector 0
@@ -29,14 +30,51 @@ vector_%1:
     %assign vector vector + 1
 %endrep
 
-fatal_entry:
-    ; Capture the fault address before calling C. CLD clears the direction
-    ; flag and aligning RSP to 16 bytes satisfies the C calling convention.
-    ; The C handler halts, so this path does not restore registers or return.
-    mov rcx, cr2
+common_stub:
+    ; Save all general purpose registers without modifying them first
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp          ; Pass pointer to struct exception_frame as 1st arg
+    mov rbx, rsp          ; Save unaligned RSP in callee saved RBX
     cld
-    and rsp, -16
+    and rsp, -16          ; Align stack to 16 bytes for System V ABI
     call exception_handler
+    mov rsp, rbx          ; Restore original RSP
+
+    ; Restore all general purpose registers
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+
+    ; Remove vector, has_error_code, and error_code (3 * 8 = 24 bytes)
+    add rsp, 24
+    iretq
 
 section .rodata align=8
 global vector_stubs
