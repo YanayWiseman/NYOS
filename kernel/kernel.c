@@ -87,14 +87,46 @@ _Noreturn void kernel_main(const struct nyos_boot_info* boot_info)
     __asm__ volatile("nyx_test_rip: ud2");
 #elif defined(NYX_TEST_PAGE_FAULT)
     // Both boot paths leave the first address above 4 GiB unmapped.
-    __asm__ volatile("nyx_test_rip: movb (%0), %%al"
-                     : : "r"(UINT64_C(0x100000000)) : "rax", "memory");
+    __asm__ volatile("nyx_test_rip: movb (%0), %%al" : : "r"(UINT64_C(0x100000000)) : "rax", "memory");
 #elif defined(NYX_TEST_STACK_SWITCH)
     // This test gate uses the same emergency stack as the double-fault gate.
     __asm__ volatile("int $254\nnyx_test_rip:");
 #elif defined(NYX_TEST_UNEXPECTED_INTERRUPT)
     // A software interrupt saves the address immediately after INT.
     __asm__ volatile("int $255\nnyx_test_rip:");
+#elif defined(NYX_TEST_DIVIDE_ERROR)
+    uint64_t zero = 0;
+    __asm__ volatile(
+        "xor %%edx, %%edx\n\t"
+        "mov $1, %%eax\n\t"
+        "nyx_test_rip:\n\t"
+        "div %[divisor]"
+        :
+        : [divisor] "r"(zero)
+        : "rax", "rdx");
+#elif defined(NYX_TEST_BREAKPOINT)
+    uint64_t r12_val = 0x1111222233334444ULL;
+    uint64_t r13_val = 0x5555666677778888ULL;
+    uint64_t r14_val = 0x9999AAAABBBBCCCCULL;
+    uint64_t r15_val = 0xDDDDEEEEFFFF0000ULL;
+    uint64_t rbx_val = 0x123456789ABCDEF0ULL;
+
+    __asm__ volatile(
+        "int3\n\t"
+        "nyx_test_rip:"
+        : "+b"(rbx_val), "+r"(r12_val), "+r"(r13_val), "+r"(r14_val), "+r"(r15_val)
+        :
+        : "memory");
+
+    if (rbx_val == 0x123456789ABCDEF0ULL && r12_val == 0x1111222233334444ULL && r13_val == 0x5555666677778888ULL &&
+        r14_val == 0x9999AAAABBBBCCCCULL && r15_val == 0xDDDDEEEEFFFF0000ULL)
+    {
+        debug_write("NYX: Breakpoint returned with registers intact.\r\n");
+    }
+    else
+    {
+        debug_write("NYX: Breakpoint register corruption!\r\n");
+    }
 #endif
 
     // Normal boot ends here for now. Failed handoff checks also stop here.
