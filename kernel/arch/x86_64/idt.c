@@ -8,6 +8,7 @@
 enum
 {
     IDT_ENTRY_COUNT = 256,
+    BREAKPOINT_VECTOR = 3,
     PAGE_FAULT_VECTOR = 14,
     // 0x8E marks a present ring 0 interrupt gate. Entry clears the interrupt flag.
     PRESENT_KERNEL_INTERRUPT_GATE = 0x8E
@@ -148,8 +149,7 @@ static void write_hex(uint64_t value)
  * For a page fault, CR2 holds the virtual address the CPU tried to access.
  * All entries currently report the event and halt.
  */
-_Noreturn void exception_handler(unsigned int vector, uint64_t rip,
-                                 const uint64_t* error_code, uint64_t cr2)
+void exception_handler(unsigned int vector, uint64_t rip, const uint64_t* error_code, uint64_t cr2)
 {
 #ifdef NYX_TEST_STACK_SWITCH
     if (vector == 254 && on_double_fault_stack(&rip))
@@ -161,6 +161,7 @@ _Noreturn void exception_handler(unsigned int vector, uint64_t rip,
     write_vector(vector);
     debug_write("), RIP=");
     write_hex(rip);
+
     if (error_code)
     {
         debug_write(", error=");
@@ -171,6 +172,7 @@ _Noreturn void exception_handler(unsigned int vector, uint64_t rip,
         debug_write(", CR2=");
         write_hex(cr2);
     }
+    
     debug_write("\r\n");
     cpu_halt_forever();
 }
